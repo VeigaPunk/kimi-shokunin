@@ -8,7 +8,7 @@ by steer.
 
 Lanes are declared in `shokunin.conf` at the fleet root. The driver sources this
 configuration once at startup and does not reload it each tick. Each `LANES` row
-is `<id>|<repo>|<axes>`; `repo` is relative to `$SHONOKIN_ROOT`, and `.` means
+is `<id>|<repo>|<axes>`; `repo` is relative to `$SHOKUNIN_ROOT`, and `.` means
 the fleet root. The driver derives each lane's working directory from `repo`.
 Rows have no per-lane route field. Runtime model selection is determined by
 `SUBSTRATE_CMD` and the host/operator's global model routing.
