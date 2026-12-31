@@ -5,6 +5,11 @@
 # watchdog then closes the round and launches a fresh process for round N+1.
 # Defaults: tick 450s, cap 1024 rounds/lane. Bash + coreutils + flock.
 #
+# Usage: shokunin-watchdog.sh [--check | --help]
+#   --check  print lane<TAB>round<TAB>cwd for each lane and validate lane cwds
+#            (exit 1 if any is missing); writes nothing, takes no lock.
+#   --help   print this usage and exit.
+#
 # Config: $SHOKUNIN_CONF, else $SHOKUNIN_ROOT/shokunin.conf (copy
 # templates/shokunin.conf.example and edit). The conf is SOURCED (trusted
 # operator code) and may set:
@@ -16,10 +21,14 @@
 #   LANES             pipe table, one lane per line:
 #                       <id>|<repo relative to SHOKUNIN_ROOT; "." = fleet root>|<axes>
 #   SUBSTRATE_CMD     lane launcher; %C expands to the lane cwd, %P to the
-#                     rendered prompt file. Runs via the shell in the lane cwd
-#                     and must hold the agent in the FOREGROUND (the driver
-#                     tracks the process group; backgrounding orphans the
-#                     round). The conf is trusted — it is sourced anyway.
+#                     rendered prompt file. A shell string is evaluated in the
+#                     lane cwd (lane cwd or prompt paths containing " $ ` \ or
+#                     a newline are refused; use the array form instead). A
+#                     bash array such as SUBSTRATE_CMD=(kimi --headless --cwd
+#                     %C --prompt-file %P) runs as argv with no eval. Must hold
+#                     the agent in the FOREGROUND (the driver tracks the
+#                     process group; backgrounding orphans the round). The
+#                     conf is trusted — it is sourced anyway.
 # Prompt: rendered from templates/round-prompt.md substituting {{LANE}},
 #   {{ROUND}}, {{AXES}}, {{FLEET_ROOT}}, {{LANE_REPO}}, and the legacy literal
 #   {{FLEET_ROOT}}/<{{LANE}}-repo> (replaced by the lane cwd). All
@@ -31,6 +40,33 @@
 #   .ufo/state/<lane>.report-baseline holds "round SHA256" for the report bytes
 #   captured immediately before launch or after a blocked source-gate check.
 set -u
+
+usage() {
+  cat <<'EOF'
+usage: shokunin-watchdog.sh [--check | --help]
+  --check  print lane<TAB>round<TAB>cwd for each lane; exit 1 if a cwd is not a directory
+  --help   print this usage and exit
+EOF
+}
+
+WATCHDOG_MODE=run
+if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+  case $# in
+    0) ;;
+    1)
+      case $1 in
+        --check) WATCHDOG_MODE=check ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+      esac
+      ;;
+    *)
+      echo "ERROR: unexpected arguments: $*" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+fi
 
 SHOKUNIN_ROOT=${SHOKUNIN_ROOT:-$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")/.." && pwd)}
 export SHOKUNIN_ROOT
@@ -65,6 +101,24 @@ MAX_ROUNDS=$ROUND_CAP
 
 log() { echo "$(date -Is) $*" >> "$UFO/watchdog.log"; }
 
+# write_state <path> <content>: atomic replace via $path.tmp.$$ + mv -fT.
+write_state() {
+  local path="$1" content="$2" tmp="$1.tmp.$$"
+  if ! printf '%s\n' "$content" > "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! mv -fT -- "$tmp" "$path"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# shell_unsafe — true when a shell-string launch would interpret the value.
+shell_unsafe() {
+  case $1 in *[\"\$\`\\$'\n']*) return 0 ;; *) return 1 ;; esac
+}
+
 # --- lane roster from conf LANES pipe-table ----------------------------------
 : "${LANES:?$CONF must define the LANES table (<id>|<repo>|<axes> per line)}"
 declare -A LANE_CWD=() LANE_AXES=() LANE_REPO=()
@@ -83,17 +137,16 @@ EOF
 [ ${#LANE_CWD[@]} -gt 0 ] || die "no lanes parsed from LANES in $CONF"
 # deterministic per-tick lane order (dossier Low: assoc-array order is random)
 mapfile -t LANE_LIST < <(printf '%s\n' "${!LANE_CWD[@]}" | LC_ALL=C sort)
-mkdir -p "$UFO/state" "$UFO/prompts" "$UFO/reports"
 
 # round_of — bootstrap missing, empty, or corrupt state at round 1. Parse
 # validated digits as base 10 so values such as 08 never enter octal arithmetic.
-round_of() { # lane
+round_of() { # lane [quiet]
   local lane="$1" n normalized
   n=$(cat "$UFO/state/$lane.round" 2>/dev/null) || { printf '1\n'; return; }
   case $n in
     '') printf '1\n' ;;
     *[!0-9]*)
-      log "state-corrupt $lane :: invalid .round; treating as round 1"
+      [ "${2:-}" = quiet ] || log "state-corrupt $lane :: invalid .round; treating as round 1"
       printf '1\n'
       ;;
     *)
@@ -103,6 +156,20 @@ round_of() { # lane
       ;;
   esac
 }
+
+if [ "$WATCHDOG_MODE" = check ]; then
+  _rc=0
+  for _lane in "${LANE_LIST[@]}"; do
+    _n=$(round_of "$_lane" quiet)
+    printf '%s\t%s\t%s\n' "$_lane" "$_n" "${LANE_CWD[$_lane]}"
+    if [ ! -d "${LANE_CWD[$_lane]}" ]; then
+      echo "ERROR: lane $_lane cwd is not a directory: ${LANE_CWD[$_lane]}" >&2
+      _rc=1
+    fi
+  done
+  exit "$_rc"
+fi
+mkdir -p "$UFO/state" "$UFO/prompts" "$UFO/reports"
 
 # Report lifecycle identity uses report bytes, never modification times.
 report_digest() { # report path; a missing report is the empty byte stream
@@ -119,22 +186,15 @@ report_digest() { # report path; a missing report is the empty byte stream
 
 record_report_baseline() { # lane round; atomically save the current report digest
   local lane="$1" n="$2" f="$UFO/reports/round-$2/$1.md"
-  local state="$UFO/state/$1.report-baseline" digest tmp
+  local state="$UFO/state/$1.report-baseline" digest
   digest=$(report_digest "$f") || {
     log "report-baseline-fail $lane round=$n :: cannot hash report"
     return 1
   }
-  tmp="$state.tmp.$$"
-  if ! printf '%s %s\n' "$n" "$digest" > "$tmp"; then
-    rm -f -- "$tmp"
+  write_state "$state" "$n $digest" || {
     log "report-baseline-fail $lane round=$n :: cannot write state"
     return 1
-  fi
-  if ! mv -fT -- "$tmp" "$state"; then
-    rm -f -- "$tmp"
-    log "report-baseline-fail $lane round=$n :: cannot replace state"
-    return 1
-  fi
+  }
 }
 
 # report_of — content check, not existence (H5): a real report carries a SHONEN
@@ -181,25 +241,44 @@ render_prompt() {
   t=${t//"{{ROUND}}"/"$n"}
   t=${t//"{{AXES}}"/"${LANE_AXES[$lane]:-}"}
   t=${t//"{{FLEET_ROOT}}"/"$SHOKUNIN_ROOT"}
-  printf '%s\n' "$t" > "$out"
+  write_state "$out" "$t"
 }
 
 # launch_lane — substrate-neutral (C1): the conf's SUBSTRATE_CMD decides how a
 # lane process starts; %C expands to the lane cwd, %P to the rendered prompt.
+# A bash-array SUBSTRATE_CMD runs as argv with no eval; a string runs through
+# eval and is refused when a path contains shell metacharacters.
 # The lane runs under setsid in its OWN process group (H4) tagged with
 # SHOKUNIN_LANE/SHOKUNIN_ROUND in the environment (H3); .mission records the
 # group leader pid. 'exit $?' as the last wrapper command keeps bash as the
 # group leader (no implicit exec-into-agent).
 launch_lane() {
-  local lane="$1" n="$2" prompt pid run_cmd
+  local lane="$1" n="$2" prompt pid run_cmd arg
+  local -a argv=()
+  local is_argv=0
   [ "$n" -le "$MAX_ROUNDS" ] || { log "cap $lane round=$n (ROUND_CAP=$MAX_ROUNDS)"; return 1; }
+  # For an array this tests element 0, the program name.
   [ -n "${SUBSTRATE_CMD:-}" ] || { log "launch-fail $lane round=$n :: SUBSTRATE_CMD unset"; return 1; }
+  [[ ${SUBSTRATE_CMD@a} == *a* ]] && is_argv=1
   [ -d "${LANE_CWD[$lane]:-}" ] || { log "launch-fail $lane round=$n :: cwd missing: ${LANE_CWD[$lane]:-}"; return 1; }
   prompt="$UFO/prompts/${lane}-round-${n}.md"
+  if [ "$is_argv" -eq 0 ] && shell_unsafe "${LANE_CWD[$lane]}$prompt"; then
+    log "launch-fail $lane round=$n :: cwd or prompt path contains shell metacharacters; use the array form of SUBSTRATE_CMD"
+    return 1
+  fi
   mkdir -p "$UFO/reports/round-$n"
   render_prompt "$lane" "$n" || { log "launch-fail $lane round=$n :: prompt render failed"; return 1; }
-  run_cmd=${SUBSTRATE_CMD//%C/${LANE_CWD[$lane]}}
-  run_cmd=${run_cmd//%P/$prompt}
+  shopt -u patsub_replacement 2>/dev/null || true   # '&' must stay literal
+  if [ "$is_argv" -eq 1 ]; then
+    for arg in "${SUBSTRATE_CMD[@]}"; do
+      arg=${arg//%C/${LANE_CWD[$lane]}}
+      arg=${arg//%P/$prompt}
+      argv+=("$arg")
+    done
+  else
+    run_cmd=${SUBSTRATE_CMD//%C/${LANE_CWD[$lane]}}
+    run_cmd=${run_cmd//%P/$prompt}
+  fi
   record_report_baseline "$lane" "$n" || {
     log "launch-fail $lane round=$n :: report baseline unavailable; not spawning"
     return 1
@@ -211,13 +290,19 @@ launch_lane() {
       exec {LOCKFD}>&-
     fi
     export SHOKUNIN_LANE="$lane" SHOKUNIN_ROUND="$n"
-    # shellcheck disable=SC2016  # $1/$2 expand in the inner shell, by design
-    exec setsid bash -c 'cd -- "$1" || exit 1; eval "$2"; exit $?' \
-      _ "${LANE_CWD[$lane]}" "$run_cmd"
+    if [ "$is_argv" -eq 1 ]; then
+      # shellcheck disable=SC2016  # $1/$@ expand in the inner shell, by design
+      exec setsid bash -c 'cd -- "$1" || exit 1; shift; "$@"; exit $?' \
+        _ "${LANE_CWD[$lane]}" "${argv[@]}"
+    else
+      # shellcheck disable=SC2016  # $1/$2 expand in the inner shell, by design
+      exec setsid bash -c 'cd -- "$1" || exit 1; eval "$2"; exit $?' \
+        _ "${LANE_CWD[$lane]}" "$run_cmd"
+    fi
   ) >> "$UFO/state/${lane}.out" 2>&1 &
   pid=$!
-  echo "$pid" > "$UFO/state/${lane}.mission"
-  echo "$n" > "$UFO/state/${lane}.round"
+  write_state "$UFO/state/${lane}.mission" "$pid" || log "state-write-fail $lane round=$n :: cannot write .mission"
+  write_state "$UFO/state/${lane}.round" "$n" || log "state-write-fail $lane round=$n :: cannot write .round"
   log "launch $lane round=$n pgid=$pid"
 }
 

@@ -5,7 +5,9 @@
 # community is never tier A.
 # Read-only: parses shokunin.conf LANES rows textually (never sources the conf),
 # reads corpus/SOURCES.md, writes only stdout or --out; selftest uses cleaned temp files.
-# Bash + coreutils + gawk.
+# --out is written to a same-directory temp file and renamed only on normal exit;
+# errors leave any existing --out file untouched.
+# Bash + coreutils + gawk (GNU awk required).
 #
 #   sources-census.sh [mode] [lane-or-dir ...] [--root DIR] [--file PATH]
 #                     [--today YYYY-MM-DD] [--out PATH] [--verbose]
@@ -13,9 +15,10 @@
 #   lanes:  lane ids from conf or root *-shokunin dirs, or explicit lane dirs
 #   default targets: child repositories only; conf entries with repo "." are excluded.
 #                     use --file or an explicit directory for a specific registry.
+#   --file excludes lane arguments; selftest accepts no other arguments.
 #   exit:   0 clean or warnings · 1 E/overdue findings (or census missing)
-#           · 2 usage/env/missing registry · 3 selftest failure; W-codes and unlisted
-#             lanes never change status (validate missing registry returns 2).
+#           · 2 usage/env/gawk/--out/missing registry · 3 selftest failure; W-codes and
+#             unlisted lanes never change status (validate missing registry returns 2).
 #
 # Output: TSV on stdout — lane<TAB>metric|code<TAB>value…
 #   census:   rows | tier.A|tier.B|tier.C|tier.invalid
@@ -41,10 +44,11 @@
 # 4 or more spaces are indented code and ignored. Frozen manual examples assume
 # column-zero input.
 set -u
-MODE=census; OUT=""; FILE=""; ROOT=""; ROOT_SET=0; VERBOSE=0; TODAY=""
+MODE=census; OUT=""; OUT_TMP=""; FILE=""; ROOT=""; ROOT_SET=0; VERBOSE=0; TODAY=""
+MODE_SET=0; FILE_SET=0; TODAY_SET=0; OUT_SET=0
 declare -a LANES_WANT=()
 
-usage() { sed -n '2,38p' "$0"; }
+usage() { sed -n '2,41p' "$0"; }
 die() { echo "ERROR: $*" >&2; exit 2; }
 iso_epoch() {
   gawk -v input="$1" '
@@ -63,27 +67,50 @@ iso_epoch() {
     }'
 }
 
+ARGC=$#
 while [ $# -gt 0 ]; do
   case "$1" in
-    census|validate|overdue|shared|selftest) MODE=$1; shift ;;
+    census|validate|overdue|shared|selftest)
+      [ "$MODE_SET" = 0 ] || die "duplicate mode argument: $1"
+      MODE=$1; MODE_SET=1; shift ;;
     --file)
-      [ $# -ge 2 ] || die "--file needs a path"
-      FILE=$2; shift 2 ;;
+      [ "$FILE_SET" = 0 ] || die "duplicate option --file"
+      if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then die "--file needs a path"; fi
+      FILE=$2; FILE_SET=1; shift 2 ;;
     --root)
-      [ $# -ge 2 ] || die "--root needs a path"
+      [ "$ROOT_SET" = 0 ] || die "duplicate option --root"
+      if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then die "--root needs a path"; fi
       ROOT=$2; ROOT_SET=1; shift 2 ;;
     --today)
-      [ $# -ge 2 ] || die "--today needs a date"
-      TODAY=$2; shift 2 ;;
+      [ "$TODAY_SET" = 0 ] || die "duplicate option --today"
+      if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then die "--today needs a date"; fi
+      TODAY=$2; TODAY_SET=1; shift 2 ;;
     --out)
-      [ $# -ge 2 ] || die "--out needs a path"
-      OUT=$2; shift 2 ;;
-    --verbose) VERBOSE=1; shift ;;
-    -h|--help) usage; exit 0 ;;
+      [ "$OUT_SET" = 0 ] || die "duplicate option --out"
+      if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == --* ]]; then die "--out needs a path"; fi
+      OUT=$2; OUT_SET=1; shift 2 ;;
+    --verbose)
+      [ "$VERBOSE" = 0 ] || die "duplicate option --verbose"
+      VERBOSE=1; shift ;;
+    -h|--help)
+      [ "$ARGC" -eq 1 ] || die "--help cannot be combined with other arguments"
+      usage; exit 0 ;;
     -*) echo "ERROR: unknown option $1" >&2; exit 2 ;;
-    *)  LANES_WANT+=("$1"); shift ;;
+    *)
+      for _seen in "${LANES_WANT[@]}"; do
+        if [ "$_seen" = "$1" ]; then die "duplicate lane argument: $1"; fi
+      done
+      LANES_WANT+=("$1"); shift ;;
   esac
 done
+
+if [ "$FILE_SET" = 1 ] && [ ${#LANES_WANT[@]} -gt 0 ]; then
+  die "--file cannot be combined with lane arguments"
+fi
+if [ "$MODE" = selftest ] && [ "$ARGC" -ne 1 ]; then
+  die "selftest takes no other arguments"
+fi
+command -v gawk >/dev/null 2>&1 || die "gawk is required (GNU awk)"
 
 [ -n "$ROOT" ] || ROOT=${SHOKUNIN_ROOT:-$(realpath -- "$(dirname -- "$0")/..")}
 [ -d "$ROOT" ] || die "root not a directory: $ROOT"
@@ -91,8 +118,7 @@ TODAY=${TODAY:-$(date -u +%F)}
 TODAY_S=$(iso_epoch "$TODAY") || die "--today not an ISO date: $TODAY"
 
 
-emit() { if [ -n "$OUT" ]; then printf '%s\n' "$*" >> "$OUT"; else printf '%s\n' "$*"; fi; }
-out_sink() { if [ -n "$OUT" ]; then cat >> "$OUT"; else cat; fi }
+emit() { printf '%s\n' "$*"; }
 
 # ---------------------------------------------------------------- selftest ---
 if [ "$MODE" = selftest ]; then
@@ -161,7 +187,11 @@ if [ "$MODE" = selftest ]; then
   checkx "UTC-date-in-Sao-Paulo-exit-0" 0 env TZ=America/Sao_Paulo "$0" validate --root "$froot" --today 2026-10-19 z
   check "explicit-lane-dir" "E05" "$0" validate --today 2026-10-19 "$froot/a-shokunin"
 
-  test_root=$(mktemp -d "${TMPDIR:-/tmp}/sources-census.XXXXXX") || {
+  tmp_base=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kimi-shokunin}
+  mkdir -p -- "$tmp_base" || {
+    echo "selftest: unable to create temporary directory" >&2; exit 3;
+  }
+  test_root=$(mktemp -d "$tmp_base/sources-census.XXXXXX") || {
     echo "selftest: unable to create temporary directory" >&2; exit 3;
   }
   trap 'rm -rf "$test_root"' EXIT
@@ -503,7 +533,7 @@ resolve_targets() { # fills TSV: lane<TAB>file<TAB>dir<TAB>unlisted-flag
     return
   fi
   if [ ${#LANES_WANT[@]} -eq 0 ]; then
-    TSV=$(build_roster)
+    TSV=$(build_roster) || exit 2
     [ -n "$TSV" ] || die "no lanes parsed from $ROOT/shokunin.conf"
     return
   fi
@@ -514,7 +544,7 @@ resolve_targets() { # fills TSV: lane<TAB>file<TAB>dir<TAB>unlisted-flag
       TSV=${TSV:+$TSV$'\n'}$(printf '%s\t%s\t%s\t' "${d##*/}" "$d/corpus/SOURCES.md" "$d")
       continue
     fi
-    if [ "$roster_done" = 0 ]; then roster=$(build_roster); roster_done=1; fi
+    if [ "$roster_done" = 0 ]; then roster=$(build_roster) || exit 2; roster_done=1; fi
     row=$(printf '%s\n' "$roster" | awk -F'\t' -v l="$arg" '$1==l')
     if [ -n "$row" ]; then
       TSV=${TSV:+$TSV$'\n'}$row
@@ -528,22 +558,22 @@ resolve_targets() { # fills TSV: lane<TAB>file<TAB>dir<TAB>unlisted-flag
   [ -n "$TSV" ] || die "no lanes selected"
 }
 
-trim_cell() {
+trim_cell() { # sets REPLY
   local value=$1
   while [[ "$value" == [[:space:]]* ]]; do value=${value#?}; done
   while [[ "$value" == *[[:space:]] ]]; do value=${value%?}; done
-  printf '%s' "$value"
+  REPLY=$value
 }
 
 usedby_findings() {
-  local f=$1 dir=$2 lane=$3 line id status usedby path section in_registry=0
+  local f=$1 dir=$2 lane=$3 line id status usedby path section in_registry=0 rest
   local heading_re='^ {0,3}##[[:space:]]' top_heading_re='^ {0,3}#[[:space:]]'
   local table_re='^ {0,3}\|'
   local -a cells=() paths=()
   while IFS= read -r line; do
     if [[ "$line" =~ $heading_re ]]; then
       line="${line#"${line%%[! ]*}"}"
-      section=$(trim_cell "${line:2}")
+      trim_cell "${line:2}"; section=$REPLY
       [ "$section" = Registry ] && in_registry=1 || in_registry=0
       continue
     fi
@@ -551,17 +581,25 @@ usedby_findings() {
     [ "$in_registry" = 1 ] || continue
     [[ "$line" =~ $table_re ]] || continue
     line="${line#"${line%%[! ]*}"}"
-    cells=()
-    IFS='|' read -r -a cells <<< "$line"
+    cells=(); rest=$line
+    while [[ "$rest" == *'|'* ]]; do
+      cells+=("${rest%%|*}")
+      rest=${rest#*|}
+    done
+    if [ -n "$rest" ]; then cells+=("$rest"); fi
     [ "${#cells[@]}" -ge 12 ] || continue
-    id=$(trim_cell "${cells[1]}")
-    status=$(trim_cell "${cells[8]}")
+    trim_cell "${cells[1]}"; id=$REPLY
+    trim_cell "${cells[8]}"; status=$REPLY
     [ "$status" = mined ] || continue
-    usedby=$(trim_cell "${cells[11]}")
-    paths=()
-    IFS=',' read -r -a paths <<< "$usedby"
+    trim_cell "${cells[11]}"; usedby=$REPLY
+    paths=(); rest=$usedby
+    while [[ "$rest" == *','* ]]; do
+      paths+=("${rest%%,*}")
+      rest=${rest#*,}
+    done
+    if [ -n "$rest" ]; then paths+=("$rest"); fi
     for path in "${paths[@]}"; do
-      path=$(trim_cell "$path")
+      trim_cell "$path"; path=$REPLY
       [ -n "$path" ] && [ "$path" != "—" ] || continue
       if [ ! -e "$dir/$path" ]; then
         printf '%s\tE11\t%s missing used-by %s\n' "$lane" "$id" "$path"
@@ -696,7 +734,22 @@ row_pass() {
 
 # -------------------------------------------------------------------- main ---
 resolve_targets
-[ -n "$OUT" ] && : > "$OUT"
+if [ -n "$OUT" ]; then
+  out_orig=$OUT
+  OUT=$(realpath -m -- "$OUT" 2>/dev/null) || die "cannot resolve --out: $out_orig"
+  if [ -e "$OUT" ] && [ ! -f "$OUT" ]; then
+    if ! { exec > "$OUT"; } 2>/dev/null; then die "cannot open --out: $OUT"; fi
+  else
+    OUT_TMP="$OUT.tmp.$$"
+    trap 'if [ -n "$OUT_TMP" ]; then rm -f -- "$OUT_TMP" 2>/dev/null || :; fi' EXIT
+    if ! { exec > "$OUT_TMP"; } 2>/dev/null; then
+      die "cannot create --out temp file: $OUT_TMP"
+    fi
+    if [ -f "$OUT" ]; then
+      chmod --reference="$OUT" -- "$OUT_TMP" 2>/dev/null || die "cannot preserve --out mode: $OUT"
+    fi
+  fi
+fi
 findings=0
 missing=0
 missing_error=0
@@ -723,16 +776,14 @@ while IFS=$'\t' read -r lane f dir roster_flag; do
   fi
   case "$MODE" in
     census)
-      [ -n "$out" ] && printf '%s\n' "$out" | out_sink
+      [ -n "$out" ] && printf '%s\n' "$out"
       while IFS=$'\t' read -r _ m v; do
         case "$m" in
           rows) FLEET_ROWS=$((FLEET_ROWS+v)) ;;
           tier.*) k=${m#tier.}; [ -n "$k" ] && FTIER[$k]=$(( ${FTIER[$k]:-0}+v )) ;;
           status.*) k=${m#status.}; [ -n "$k" ] && FSTATUS[$k]=$(( ${FSTATUS[$k]:-0}+v )) ;;
         esac
-      done <<EOFACC
-$out
-EOFACC
+      done < <(printf '%s\n' "$out")
       ;;
     validate)
       lane_errors=0
@@ -740,7 +791,7 @@ EOFACC
         findings=1; lane_errors=1
       fi
       if printf '%s\n' "$out" | grep -qE '	[EW][0-9]+	'; then
-        printf '%s\n' "$out" | grep -E '	[EW][0-9]+	' | out_sink
+        printf '%s\n' "$out" | grep -E '	[EW][0-9]+	'
       fi
       [ "$lane_errors" = 1 ] || emit "$lane	ok	$f"
       ;;
@@ -751,17 +802,13 @@ EOFACC
           *$'\toverdue\t'*) OVERDUE_LINES+=("$line") ;;
           *) emit "$line" ;;
         esac
-      done <<EOFOD
-$out
-EOFOD
+      done < <(printf '%s\n' "$out")
       ;;
     shared)
       [ -n "$out" ] && SHARED_ROWS=${SHARED_ROWS:+$SHARED_ROWS$'\n'}$out
       ;;
   esac
-done <<EOFTSV
-$TSV
-EOFTSV
+done < <(printf '%s\n' "$TSV")
 
 case "$MODE" in
   census)
@@ -773,11 +820,11 @@ case "$MODE" in
   overdue)
     if [ ${#OVERDUE_LINES[@]} -gt 0 ]; then
       findings=1
-      printf '%s\n' "${OVERDUE_LINES[@]}" | sort -t' ' -k2 -rn | out_sink
+      printf '%s\n' "${OVERDUE_LINES[@]}" | sort -t' ' -k2 -rn
     fi
     ;;
   shared)
-    if ! shared_out=$(gawk -F'\t' '
+    if ! shared_out=$(printf '%s\n' "$SHARED_ROWS" | gawk -F'\t' '
       $2=="url" {
         url=$3; lane=$1
         if (!(url in url_seen)) { url_seen[url]=1; order[++n]=url }
@@ -793,14 +840,20 @@ case "$MODE" in
           url=order[i]
           if (count[url]>=2) printf "%s\tshared\t%s\n",url,lanes[url]
         }
-      }' <<< "$SHARED_ROWS"); then
+      }'); then
       die "gawk failed while aggregating shared sources"
     fi
-    [ -n "$shared_out" ] && printf '%s\n' "$shared_out" | out_sink
+    [ -n "$shared_out" ] && printf '%s\n' "$shared_out"
     ;;
 esac
 
-if [ "$MODE" = census ] && [ "$missing" -gt 0 ]; then exit 1; fi
-[ "$missing_error" = 1 ] && exit 2
-[ "$findings" = 1 ] && exit 1
-exit 0
+rc=0
+if [ "$MODE" = census ] && [ "$missing" -gt 0 ]; then rc=1
+elif [ "$missing_error" = 1 ]; then rc=2
+elif [ "$findings" = 1 ]; then rc=1
+fi
+if [ -n "$OUT_TMP" ]; then
+  mv -fT -- "$OUT_TMP" "$OUT" 2>/dev/null || die "cannot replace --out: $OUT"
+  OUT_TMP=""
+fi
+exit "$rc"

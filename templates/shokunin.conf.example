@@ -23,10 +23,12 @@ aggregator|.|cross-lane quality, mint/dormancy calls, corpus review
 example|<example>-shokunin|operability + freshness (<domain phrase>)
 "
 
-# Substrate launch command. %C expands to the lane working directory, %P to the round
-# prompt file generated from templates/round-prompt.md. Placeholder shows a headless-style
-# kimi invocation — adjust to whatever substrate actually serves your lanes.
-SUBSTRATE_CMD='kimi --headless --cwd "%C" --prompt-file "%P"'
+# Substrate launch command, one array element per argument, run without a shell. %C expands
+# to the lane working directory, %P to the round prompt file generated from
+# templates/round-prompt.md. Placeholder shows a headless-style kimi invocation — adjust to
+# whatever substrate actually serves your lanes. A launcher that needs shell syntax can be
+# one string instead, SUBSTRATE_CMD='...', which runs through the shell.
+SUBSTRATE_CMD=(kimi --headless --cwd %C --prompt-file %P)
 
 # Route table: role -> model assignments for L2 subagents (planner, connector, executor,
 # scribe, scout, reviewer, critic, sentinel, ...). The HOST decides these per its own

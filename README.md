@@ -37,7 +37,8 @@ kimi-shokunin/
 └── scripts/
     ├── shokunin-watchdog.sh    respawn-per-round driver (450s tick, cap 1024)
     ├── sources-census.sh       corpus/SOURCES.md census and validation
-    └── mint-agent.sh           non-interactive mint scaffold + wiring
+    ├── mint-agent.sh           non-interactive mint scaffold + wiring
+    └── cli-selftest.sh         sandboxed tests of the four command-line tools
 ```
 
 ## How a shokunin learns
@@ -74,10 +75,11 @@ Fleet mode (round-by-round driver over many lanes):
 
 ```
 cp templates/shokunin.conf.example shokunin.conf   # edit the LANES table + SUBSTRATE_CMD
+scripts/shokunin-watchdog.sh --check               # validate the conf and list lanes; starts nothing
 scripts/shokunin-watchdog.sh                       # or: SHOKUNIN_CONF=/path/to/shokunin.conf
 ```
 
-The configured `SHONOKIN_ROOT` is the fleet root. Alongside `MISSION.md`,
+The configured `SHOKUNIN_ROOT` is the fleet root. Alongside `MISSION.md`,
 `AXES.md`, `MANIFEST.json`, and `.ufo/`, it must contain
 `templates/round-prompt.md` and `scripts/sources-census.sh`; the driver renders
 the former and child prompts run the latter.
@@ -87,14 +89,21 @@ have no corpus and are excluded; pass an explicit `--file` or directory to inspe
 registry.
 
 `SUBSTRATE_CMD` (set in the conf) is the substrate-neutral lane launcher: a
-shell command in which `%C` expands to the lane working directory and `%P` to
-the rendered round-prompt file. The shipped example shows a headless-style
-Kimi invocation — point it at whatever substrate serves your lanes. Touch
-`.ufo/fleet-wrap` to halt respawns; remove it to resume.
+Bash array of arguments in which `%C` expands to the lane working directory and
+`%P` to the rendered round-prompt file, run without a shell. A launcher that needs
+shell syntax can be a single string instead. The shipped example shows a
+headless-style Kimi invocation — point it at whatever substrate serves your lanes.
+Touch `.ufo/fleet-wrap` to halt respawns; remove it to resume.
 
 The watchdog requires Linux with readable `/proc` and `setsid` (plus Bash,
 coreutils, and `flock`) for tagged process-group liveness; the lane substrate
-remains selectable through `SUBSTRATE_CMD`.
+remains selectable through `SUBSTRATE_CMD`. `sources-census.sh` requires `gawk` (GNU
+awk), and `mint-agent.sh` requires `git` and `flock`.
+
+`scripts/mint-agent.sh --dry-run ...` prints what a mint would create and append
+without writing, and `--check ...` reports whether the lane is minted (exit 3 if
+not). Repeating a finished mint changes nothing; repeating an interrupted one
+finishes it. All four tools exit 2 on a usage error.
 
 ## Contract in one line
 
@@ -112,7 +121,15 @@ From a Kimi Code CLI session:
 
 Local dev: `/plugins install /path/to/kimi-shokunin`, then `/reload`.
 `./install.sh` runs the sanity gate (required files and census self-test fixtures, mint-kit
-shape, `bash -n`, and manifest JSON) before you install.
+shape, `bash -n`, `gawk`, and manifest JSON) before you install.
+
+After changing a script, run both self-tests. They work in a temporary directory
+under `$TMPDIR`, or `~/.cache/kimi-shokunin` when it is unset:
+
+```
+scripts/sources-census.sh selftest   # census and validation rules
+scripts/cli-selftest.sh              # arguments, mint, and watchdog rounds
+```
 
 ## Provenance
 
@@ -124,6 +141,14 @@ revision they vendor, while fleet-specific configuration and history remain
 deployment data, not protocol authority.
 
 ## Changelog
+
+- **2026-12-21 — command-line hardening.** Unknown, duplicate and valueless arguments
+  now exit 2. `mint-agent.sh` can be repeated safely, gains `--check` and `--dry-run`, and
+  no longer lets a domain containing `"`, `$`, a backtick or `\` break or run code in
+  `shokunin.conf`. The watchdog gains `--help` and `--check`, and `SUBSTRATE_CMD` can be an
+  array that runs without a shell; the string form still works, except for lane paths
+  containing those same characters.
+  State files, the conf and census `--out` are replaced atomically.
 
 - **2026-10-19 — canonical learning-contract sync.** Integrated the ratified
   amendments from fleet-root revision `dcf3b6484e02452fc7aec55d724744de188779b9`:
